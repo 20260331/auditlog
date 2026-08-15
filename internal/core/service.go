@@ -27,11 +27,12 @@ func (f BatchSinkFunc) Deliver(ctx context.Context, events []Event) ([]int, erro
 }
 
 type Service struct {
-	mu     sync.Mutex
-	events []Event
-	cursor int
-	failed bool
-	sink   BatchSink
+	mu           sync.Mutex
+	events       []Event
+	cursor       int
+	acknowledged map[int]struct{}
+	failed       bool
+	sink         BatchSink
 }
 
 func New() *Service {
@@ -45,7 +46,11 @@ func New() *Service {
 }
 
 func NewWithSink(sink BatchSink) *Service {
-	return &Service{events: []Event{{1}, {2}, {3}}, sink: sink}
+	return &Service{
+		events:       []Event{{1}, {2}, {3}},
+		acknowledged: make(map[int]struct{}),
+		sink:         sink,
+	}
 }
 
 func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
@@ -66,19 +71,35 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 
 	acknowledged, err := s.sink.Deliver(ctx, pending)
 	for _, eventID := range acknowledged {
-		if eventID > s.cursor {
-			s.cursor = eventID
-		}
+		s.acknowledged[eventID] = struct{}{}
 	}
+	s.advanceCursor()
 	return Response{Delivered: acknowledged, Cursor: s.cursor}, err
 }
 
 func (s *Service) pending() []Event {
 	pending := make([]Event, 0, len(s.events))
 	for _, event := range s.events {
-		if event.ID > s.cursor {
-			pending = append(pending, event)
+		if event.ID <= s.cursor {
+			continue
 		}
+		if _, acknowledged := s.acknowledged[event.ID]; acknowledged {
+			continue
+		}
+		pending = append(pending, event)
 	}
 	return pending
+}
+
+func (s *Service) advanceCursor() {
+	for _, event := range s.events {
+		if event.ID <= s.cursor {
+			continue
+		}
+		if _, acknowledged := s.acknowledged[event.ID]; !acknowledged {
+			return
+		}
+		s.cursor = event.ID
+		delete(s.acknowledged, event.ID)
+	}
 }
