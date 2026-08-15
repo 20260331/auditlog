@@ -27,11 +27,13 @@ func (f SinkFunc) Deliver(ctx context.Context, event Event) error {
 }
 
 type Service struct {
-	mu     sync.Mutex
-	events []Event
-	cursor int
-	failed bool
-	sink   Sink
+	mu        sync.Mutex
+	events    []Event
+	cursor    int
+	delivered map[int]struct{}
+	inflight  map[int]struct{}
+	failed    bool
+	sink      Sink
 }
 
 func New() *Service {
@@ -39,45 +41,93 @@ func New() *Service {
 }
 
 func NewWithSink(sink Sink) *Service {
-	return &Service{events: []Event{{1}, {2}, {3}}, sink: sink}
+	return &Service{
+		events:    []Event{{1}, {2}, {3}},
+		delivered: make(map[int]struct{}),
+		inflight:  make(map[int]struct{}),
+		sink:      sink,
+	}
 }
 
+// Run forwards pending events to the sink. Each event is claimed, delivered,
+// and committed one at a time so that concurrent callers never operate on the
+// same event. Claiming reserves an event (marks it in-flight) before delivery;
+// commit advances the cursor only after the sink accepts the event. If a run
+// fails or is canceled before an event is accepted, the claimed event is
+// released back to the available pool for a later caller or retry.
 func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
-	pending, cursor := s.pending()
 	out := []int{}
-	for _, e := range pending {
+	for {
 		if err := ctx.Err(); err != nil {
-			return Response{Delivered: out, Cursor: cursor}, err
+			return Response{Delivered: out, Cursor: s.snapshot()}, err
+		}
+		e, ok := s.claim()
+		if !ok {
+			break
 		}
 		if r.FailFirst && s.rejectFirst() {
-			return Response{Delivered: out, Cursor: cursor}, errors.New("sink rejected event " + strconv.Itoa(e.ID))
+			s.release(e.ID)
+			return Response{Delivered: out, Cursor: s.snapshot()}, errors.New("sink rejected event " + strconv.Itoa(e.ID))
 		}
 		if err := s.sink.Deliver(ctx, e); err != nil {
-			return Response{Delivered: out, Cursor: cursor}, err
+			s.release(e.ID)
+			return Response{Delivered: out, Cursor: s.snapshot()}, err
 		}
 		out = append(out, e.ID)
-		cursor = s.commit(e.ID)
+		s.commit(e.ID)
 	}
-	return Response{Delivered: out, Cursor: cursor}, nil
+	return Response{Delivered: out, Cursor: s.snapshot()}, nil
 }
 
-func (s *Service) pending() ([]Event, int) {
+// claim atomically reserves the next available event so no concurrent caller
+// can deliver it. It returns false when no event is both undelivered and
+// unclaimed. The claim is held until commit or release.
+func (s *Service) claim() (Event, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	pending := make([]Event, 0, len(s.events))
-	for _, event := range s.events {
-		if event.ID > s.cursor {
-			pending = append(pending, event)
+	for _, e := range s.events {
+		if _, inflight := s.inflight[e.ID]; inflight {
+			continue
 		}
+		if _, done := s.delivered[e.ID]; done {
+			continue
+		}
+		s.inflight[e.ID] = struct{}{}
+		return e, true
 	}
-	return pending, s.cursor
+	return Event{}, false
+}
+
+// commit marks a claimed event as delivered and advances the cursor over the
+// contiguous run of delivered events starting just above it. The cursor never
+// moves past an undelivered event, so it reflects only successfully delivered
+// events even when deliveries complete out of order across callers.
+func (s *Service) commit(eventID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inflight, eventID)
+	s.delivered[eventID] = struct{}{}
+	for {
+		next := s.cursor + 1
+		if _, ok := s.delivered[next]; !ok {
+			break
+		}
+		s.cursor = next
+	}
+}
+
+// release returns a claimed-but-undelivered event to the available pool so a
+// later caller (or retry) can pick it up. The cursor is untouched because the
+// event was never accepted by the sink.
+func (s *Service) release(eventID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inflight, eventID)
 }
 
 func (s *Service) rejectFirst() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	if s.failed {
 		return false
 	}
@@ -85,12 +135,8 @@ func (s *Service) rejectFirst() bool {
 	return true
 }
 
-func (s *Service) commit(eventID int) int {
+func (s *Service) snapshot() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if eventID > s.cursor {
-		s.cursor = eventID
-	}
 	return s.cursor
 }
