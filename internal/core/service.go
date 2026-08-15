@@ -47,7 +47,6 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 	defer s.mu.Unlock()
 
 	out := []int{}
-	nextCursor := s.cursor
 	for _, e := range s.events {
 		if err := ctx.Err(); err != nil {
 			return Response{Delivered: out, Cursor: s.cursor}, err
@@ -63,8 +62,7 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 			return Response{Delivered: out, Cursor: s.cursor}, err
 		}
 		out = append(out, e.ID)
-		nextCursor = e.ID
+		s.cursor = e.ID
 	}
-	s.cursor = nextCursor
 	return Response{Delivered: out, Cursor: s.cursor}, nil
 }
