@@ -27,6 +27,7 @@ func (f SinkFunc) Deliver(ctx context.Context, event Event) error {
 }
 
 type Service struct {
+	runMu  sync.Mutex
 	mu     sync.Mutex
 	events []Event
 	cursor int
@@ -43,6 +44,10 @@ func NewWithSink(sink Sink) *Service {
 }
 
 func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
+	// Keep selection, delivery, and cursor advancement in one ownership window.
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+
 	pending, cursor := s.pending()
 	out := []int{}
 	for _, e := range pending {
