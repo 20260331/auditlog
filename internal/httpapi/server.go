@@ -60,6 +60,10 @@ func (e *decodeError) Error() string {
 	return "decode " + e.stage + ": " + e.cause.Error()
 }
 
+func (e *decodeError) Unwrap() error {
+	return e.cause
+}
+
 func decodeErrorStatus(err error) int {
 	var maxBytesError *http.MaxBytesError
 	if errors.As(err, &maxBytesError) {
