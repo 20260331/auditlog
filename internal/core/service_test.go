@@ -5,7 +5,9 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
+	"time"
 
 	"example.com/auditlog/internal/core"
 )
@@ -53,24 +55,17 @@ func TestCanceledRunDoesNotAdvanceCursor(t *testing.T) {
 }
 
 func TestConcurrentRunsDeliverEachEventOnce(t *testing.T) {
-	const callers = 128
+	sink := newRendezvousSink()
+	svc := core.NewWithSink(sink)
+	results := make(chan core.Response, 2)
+	errs := make(chan error, 2)
 
-	svc := core.New()
-	start := make(chan struct{})
-	results := make(chan core.Response, callers)
-	errs := make(chan error, callers)
-	for range callers {
-		go func() {
-			<-start
-			res, err := svc.Run(context.Background(), core.Request{})
-			results <- res
-			errs <- err
-		}()
-	}
-	close(start)
+	go runService(svc, results, errs)
+	<-sink.firstEntered
+	go runService(svc, results, errs)
 
 	var delivered []int
-	for range callers {
+	for range 2 {
 		res := <-results
 		delivered = append(delivered, res.Delivered...)
 		if err := <-errs; err != nil {
@@ -81,4 +76,41 @@ func TestConcurrentRunsDeliverEachEventOnce(t *testing.T) {
 	if !reflect.DeepEqual(delivered, []int{1, 2, 3}) {
 		t.Fatalf("delivered=%v, want each event exactly once", delivered)
 	}
+}
+
+func runService(svc *core.Service, results chan<- core.Response, errs chan<- error) {
+	res, err := svc.Run(context.Background(), core.Request{})
+	results <- res
+	errs <- err
+}
+
+type rendezvousSink struct {
+	firstEntered chan struct{}
+	releaseFirst chan struct{}
+	first        sync.Once
+	release      sync.Once
+}
+
+func newRendezvousSink() *rendezvousSink {
+	return &rendezvousSink{
+		firstEntered: make(chan struct{}),
+		releaseFirst: make(chan struct{}),
+	}
+}
+
+func (s *rendezvousSink) Deliver(context.Context, core.Event) error {
+	isFirst := false
+	s.first.Do(func() {
+		isFirst = true
+		close(s.firstEntered)
+	})
+	if isFirst {
+		select {
+		case <-s.releaseFirst:
+		case <-time.After(200 * time.Millisecond):
+		}
+	} else {
+		s.release.Do(func() { close(s.releaseFirst) })
+	}
+	return nil
 }
