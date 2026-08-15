@@ -15,32 +15,70 @@ type Response struct {
 	Cursor    int   `json:"cursor"`
 }
 type Event struct{ ID int }
+
+type BatchSink interface {
+	Deliver(context.Context, []Event) ([]int, error)
+}
+
+type BatchSinkFunc func(context.Context, []Event) ([]int, error)
+
+func (f BatchSinkFunc) Deliver(ctx context.Context, events []Event) ([]int, error) {
+	return f(ctx, events)
+}
+
 type Service struct {
 	mu     sync.Mutex
 	events []Event
 	cursor int
 	failed bool
+	sink   BatchSink
 }
 
-func New() *Service { return &Service{events: []Event{{1}, {2}, {3}}} }
+func New() *Service {
+	return NewWithSink(BatchSinkFunc(func(_ context.Context, events []Event) ([]int, error) {
+		acknowledged := make([]int, 0, len(events))
+		for _, event := range events {
+			acknowledged = append(acknowledged, event.ID)
+		}
+		return acknowledged, nil
+	}))
+}
+
+func NewWithSink(sink BatchSink) *Service {
+	return &Service{events: []Event{{1}, {2}, {3}}, sink: sink}
+}
+
 func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	out := []int{}
-	for _, e := range s.events {
-		if err := ctx.Err(); err != nil {
-			return Response{Delivered: out, Cursor: s.cursor}, err
-		}
-		if e.ID <= s.cursor {
-			continue
-		}
-		if r.FailFirst && !s.failed {
-			s.failed = true
-			return Response{Delivered: out, Cursor: s.cursor}, errors.New("sink rejected event " + strconv.Itoa(e.ID))
-		}
-		out = append(out, e.ID)
-		s.cursor = e.ID
+	if err := ctx.Err(); err != nil {
+		return Response{Delivered: []int{}, Cursor: s.cursor}, err
 	}
-	return Response{Delivered: out, Cursor: s.cursor}, nil
+	pending := s.pending()
+	if len(pending) == 0 {
+		return Response{Delivered: []int{}, Cursor: s.cursor}, nil
+	}
+	if r.FailFirst && !s.failed {
+		s.failed = true
+		return Response{Delivered: []int{}, Cursor: s.cursor}, errors.New("sink rejected event " + strconv.Itoa(pending[0].ID))
+	}
+
+	acknowledged, err := s.sink.Deliver(ctx, pending)
+	for _, eventID := range acknowledged {
+		if eventID > s.cursor {
+			s.cursor = eventID
+		}
+	}
+	return Response{Delivered: acknowledged, Cursor: s.cursor}, err
+}
+
+func (s *Service) pending() []Event {
+	pending := make([]Event, 0, len(s.events))
+	for _, event := range s.events {
+		if event.ID > s.cursor {
+			pending = append(pending, event)
+		}
+	}
+	return pending
 }
