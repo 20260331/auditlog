@@ -47,7 +47,6 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 	defer s.mu.Unlock()
 
 	out := []int{}
-	nextCursor := s.cursor
 	for _, e := range s.events {
 		if err := ctx.Err(); err != nil {
 			return Response{Delivered: out, Cursor: s.cursor}, err
@@ -62,9 +61,12 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 		if err := s.sink.Deliver(ctx, e); err != nil {
 			return Response{Delivered: out, Cursor: s.cursor}, err
 		}
+		// Persist acknowledged progress immediately so that a subsequent
+		// cancellation or sink error cannot discard already-confirmed events.
+		// Without this, a mid-batch cancellation returns the uncommitted cursor
+		// and the next retry re-delivers acknowledged events.
 		out = append(out, e.ID)
-		nextCursor = e.ID
+		s.cursor = e.ID
 	}
-	s.cursor = nextCursor
 	return Response{Delivered: out, Cursor: s.cursor}, nil
 }
