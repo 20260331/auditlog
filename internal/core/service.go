@@ -54,10 +54,14 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 }
 
 func (s *Service) page(limit int) []Event {
-	start := s.cursor
-	if start > len(s.events) {
-		start = len(s.events)
-	}
+	// Cursor is an opaque, monotonically increasing event ID, not a slice
+	// index. IDs are monotonic but not guaranteed to be contiguous, so locate
+	// the first event whose ID exceeds the cursor and serve up to limit events
+	// from there. Run advances the cursor after each delivery, so a failed or
+	// canceled page re-includes the in-flight event on retry.
+	start := sort.Search(len(s.events), func(i int) bool {
+		return s.events[i].ID > s.cursor
+	})
 	end := len(s.events)
 	if limit > 0 && start+limit < end {
 		end = start + limit
