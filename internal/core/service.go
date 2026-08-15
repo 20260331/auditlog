@@ -54,12 +54,11 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 }
 
 func (s *Service) page(limit int) []Event {
-	start := s.cursor
-	if start > len(s.events) {
-		start = len(s.events)
-	}
+	start := sort.Search(len(s.events), func(i int) bool {
+		return s.events[i].ID > s.cursor
+	})
 	end := len(s.events)
-	if limit > 0 && start+limit < end {
+	if limit > 0 && limit < end-start {
 		end = start + limit
 	}
 	return s.events[start:end]
