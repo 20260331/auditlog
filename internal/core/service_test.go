@@ -52,6 +52,44 @@ func TestCanceledRunDoesNotAdvanceCursor(t *testing.T) {
 	}
 }
 
+func TestCancellationPreservesAcknowledgedProgress(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sink := &cancelAfterFirstSink{cancel: cancel}
+	svc := core.NewWithSink(sink)
+
+	first, err := svc.Run(ctx, core.Request{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("first error=%v, want context canceled", err)
+	}
+
+	retry, err := svc.Run(context.Background(), core.Request{})
+	if err != nil {
+		t.Fatalf("retry error: %v", err)
+	}
+	if !reflect.DeepEqual(first, core.Response{Delivered: []int{1}, Cursor: 1}) {
+		t.Fatalf("first result=%#v, want event 1 acknowledged at cursor 1", first)
+	}
+	if !reflect.DeepEqual(retry, core.Response{Delivered: []int{2, 3}, Cursor: 3}) {
+		t.Fatalf("retry=%#v, want only unacknowledged events", retry)
+	}
+	if !reflect.DeepEqual(sink.delivered, []int{1, 2, 3}) {
+		t.Fatalf("sink deliveries=%v, want each event exactly once", sink.delivered)
+	}
+}
+
+type cancelAfterFirstSink struct {
+	cancel    context.CancelFunc
+	delivered []int
+}
+
+func (s *cancelAfterFirstSink) Deliver(_ context.Context, event core.Event) error {
+	s.delivered = append(s.delivered, event.ID)
+	if len(s.delivered) == 1 {
+		s.cancel()
+	}
+	return nil
+}
+
 func TestConcurrentRunsDeliverEachEventOnce(t *testing.T) {
 	const callers = 128
 
