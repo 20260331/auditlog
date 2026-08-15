@@ -4,6 +4,7 @@
 事件则应由下一次请求继续处理。当前事件 1 已经确认后发生取消，重试却会再次交付事件 1，
 破坏了每个事件只交付一次的约束。
 
+
 ```sh
 GOTOOLCHAIN=local go test ./internal/core -run '^TestCancellationPreservesAcknowledgedProgress$' -count=20
 ```
