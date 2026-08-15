@@ -82,3 +82,24 @@ func TestConcurrentRunsDeliverEachEventOnce(t *testing.T) {
 		t.Fatalf("delivered=%v, want each event exactly once", delivered)
 	}
 }
+
+func TestSparseEventIDsContinueAcrossPages(t *testing.T) {
+	svc := core.NewWithEvents([]core.Event{{ID: 50}, {ID: 10}, {ID: 35}, {ID: 20}})
+	wants := []core.Response{
+		{Delivered: []int{10, 20}, Cursor: 20},
+		{Delivered: []int{35}, Cursor: 35},
+		{Delivered: []int{50}, Cursor: 50},
+		{Delivered: []int{}, Cursor: 50},
+	}
+	limits := []int{2, 1, 2, 2}
+
+	for i, want := range wants {
+		got, err := svc.Run(context.Background(), core.Request{Limit: limits[i]})
+		if err != nil {
+			t.Fatalf("page %d error: %v", i+1, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("page %d=%#v, want %#v", i+1, got, want)
+		}
+	}
+}

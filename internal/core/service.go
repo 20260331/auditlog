@@ -3,12 +3,14 @@ package core
 import (
 	"context"
 	"errors"
+	"sort"
 	"strconv"
 	"sync"
 )
 
 type Request struct {
 	FailFirst bool `json:"fail_first"`
+	Limit     int  `json:"limit,omitempty"`
 }
 type Response struct {
 	Delivered []int `json:"delivered"`
@@ -22,18 +24,24 @@ type Service struct {
 	failed bool
 }
 
-func New() *Service { return &Service{events: []Event{{1}, {2}, {3}}} }
+func New() *Service {
+	return NewWithEvents([]Event{{1}, {2}, {3}})
+}
+
+func NewWithEvents(events []Event) *Service {
+	copied := append([]Event(nil), events...)
+	sort.Slice(copied, func(i, j int) bool { return copied[i].ID < copied[j].ID })
+	return &Service{events: copied}
+}
+
 func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	out := []int{}
-	for _, e := range s.events {
+	for _, e := range s.page(r.Limit) {
 		if err := ctx.Err(); err != nil {
 			return Response{Delivered: out, Cursor: s.cursor}, err
-		}
-		if e.ID <= s.cursor {
-			continue
 		}
 		if r.FailFirst && !s.failed {
 			s.failed = true
@@ -43,4 +51,16 @@ func (s *Service) Run(ctx context.Context, r Request) (Response, error) {
 		s.cursor = e.ID
 	}
 	return Response{Delivered: out, Cursor: s.cursor}, nil
+}
+
+func (s *Service) page(limit int) []Event {
+	start := s.cursor
+	if start > len(s.events) {
+		start = len(s.events)
+	}
+	end := len(s.events)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	return s.events[start:end]
 }
